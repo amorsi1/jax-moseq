@@ -6,10 +6,11 @@ from jax.scipy.linalg import cho_factor, cho_solve
 from textwrap import fill
 import functools
 from math import ceil
-from typing import Optional
+from typing import Any, Callable, Optional
 
 _MIXED_MAP_ITERS = 1
 _MIXED_MAP_GPUS = 1
+_DISCRETE_SAMPLER_BUDGET: Optional[int] = None
 
 
 def concatenate_stateseqs(stateseqs, mask=None):
@@ -404,6 +405,26 @@ def set_mixed_map_gpus(gpus):
     _MIXED_MAP_GPUS = gpus
 
 
+def get_discrete_sampler_budget() -> Optional[int]:
+    """Return the AR-HMM sampler's per-device byte budget, or None for automatic."""
+    return _DISCRETE_SAMPLER_BUDGET
+
+
+def set_discrete_sampler_budget(nbytes: Optional[int]) -> None:
+    """Set the AR-HMM discrete sampler's estimated workspace per device in bytes.
+
+    None restores automatic sizing (15% of the device memory limit, or 4 GiB
+    when unavailable). This targets the large state-by-frame arrays only.
+    At least one segment must fit. Other steps still use `set_mixed_map_iters`.
+    """
+    global _DISCRETE_SAMPLER_BUDGET
+    if nbytes is not None and (
+        isinstance(nbytes, bool) or not isinstance(nbytes, (int, np.integer)) or nbytes < 1
+    ):
+        raise ValueError("nbytes must be a positive integer or None")
+    _DISCRETE_SAMPLER_BUDGET = None if nbytes is None else int(nbytes)
+
+
 def _as_axes(axes, n: int, name: str) -> tuple:
     """Broadcast an int/None `axes` spec to a tuple of length `n`."""
     if axes is None or isinstance(axes, int):
@@ -562,7 +583,15 @@ def mixed_map(
     return mixed_map_f
 
 
-def mixed_map_jit(fun=None, *, static_argnames=()):
+def mixed_map_jit(
+    fun: Optional[Callable] = None,
+    *,
+    static_argnames: tuple[str, ...] = (),
+    chunk_setting: tuple[str, Callable[[], Optional[int]]] = (
+        "mixed_map_iters",
+        get_mixed_map_iters,
+    ),
+) -> Callable:
     """`jax.jit` that follows the global `mixed_map` settings.
 
     A jitted function that calls `mixed_map` reads `get_mixed_map_iters()` once
@@ -570,30 +599,29 @@ def mixed_map_jit(fun=None, *, static_argnames=()):
     ignored. This decorator passes the current iters/gpus to `fun` as the
     static keyword arguments `mixed_map_iters` and `mixed_map_gpus` (forward
     them to `mixed_map(..., iters=..., gpus=...)`), so changing the globals
-    re-traces instead.
+    re-traces instead. To use a step-specific chunk policy, supply its
+    static keyword name and getter as `chunk_setting` in place of the
+    global iteration count.
     """
+    chunk_name, get_chunk_setting = chunk_setting
 
-    def decorator(fun):
+    def decorator(fun: Callable) -> Callable:
         jitted = jax.jit(
-            fun, static_argnames=(*static_argnames, "mixed_map_iters", "mixed_map_gpus")
+            fun, static_argnames=(*static_argnames, chunk_name, "mixed_map_gpus")
         )
 
-        @functools.wraps(fun)
-        def wrapper(*args, **kwargs):
-            return jitted(
-                *args,
-                mixed_map_iters=get_mixed_map_iters(),
-                mixed_map_gpus=get_mixed_map_gpus(),
-                **kwargs,
-            )
+        def settings() -> dict[str, Optional[int]]:
+            return {
+                chunk_name: get_chunk_setting(),
+                "mixed_map_gpus": get_mixed_map_gpus(),
+            }
 
-        def lower(*args, **kwargs):
-            return jitted.lower(
-                *args,
-                mixed_map_iters=get_mixed_map_iters(),
-                mixed_map_gpus=get_mixed_map_gpus(),
-                **kwargs,
-            )
+        @functools.wraps(fun)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            return jitted(*args, **settings(), **kwargs)
+
+        def lower(*args: Any, **kwargs: Any) -> Any:
+            return jitted.lower(*args, **settings(), **kwargs)
 
         wrapper.lower = lower
         wrapper.clear_cache = jitted.clear_cache
