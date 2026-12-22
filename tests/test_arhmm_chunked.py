@@ -2,14 +2,16 @@
 
 The ``_ref_*`` functions are the upstream implementations (git 944322a) that
 compute every session's log likelihoods before the HMM step. The public
-functions must agree with them for any ``set_mixed_map_iters`` value, and must
-not hold a full (N, T - nlags, num_states) log-likelihood array.
+functions must agree with them across chunk settings and avoid full-size
+log-likelihood arrays when chunking is required.
 """
 
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import Mock
 
 import jax
 
@@ -23,6 +25,7 @@ import pytest  # noqa: E402
 from dynamax.hidden_markov_model.inference import hmm_posterior_mode  # noqa: E402
 
 from jax_moseq.models.arhmm.gibbs import (  # noqa: E402
+    _discrete_sampler_chunks,
     resample_discrete_stateseqs,
     stateseq_marginals,
     stateseq_mode,
@@ -33,7 +36,9 @@ from jax_moseq.models.arhmm.log_prob import (  # noqa: E402
 )
 from jax_moseq.utils import (  # noqa: E402
     convert_data_precision,
+    get_discrete_sampler_budget,
     get_mixed_map_iters,
+    set_discrete_sampler_budget,
     set_mixed_map_iters,
 )
 from jax_moseq.utils.autoregression import (  # noqa: E402
@@ -53,10 +58,12 @@ na = jnp.newaxis
 
 
 @pytest.fixture(autouse=True)
-def restore_iters():
+def restore_settings() -> Iterator[None]:
     old = get_mixed_map_iters()
+    budget = get_discrete_sampler_budget()
     yield
     set_mixed_map_iters(old)
+    set_discrete_sampler_budget(budget)
 
 
 # ---------------------------------------------------------------- helpers
@@ -250,6 +257,7 @@ for n, nlags in [(7, 1), (12, 3)]:
         np.testing.assert_array_equal(T.stateseq_mode(*args), exp_mode)
         mll = T.marginal_log_likelihood(m["mask"], m["x"], m["Ab"], m["Q"], m["pi"])
         np.testing.assert_allclose(mll, exp_mll, rtol=1e-4)
+T.test_sampler_budget_controls_chunk_shapes_and_preserves_draws()
 T._check_posterior()
 print("OK")
 """
@@ -326,6 +334,7 @@ def test_no_full_loglik_array(k):
     m = make_model(MN, MT, MS, MD, 1, seed=0)
     a = model_args(m)
     set_mixed_map_iters(k)
+    set_discrete_sampler_budget(2 * MTN * MS * m["x"].dtype.itemsize * 2)
     seed = jr.PRNGKey(0)
     cases = {
         # the (N, T, S) marginals output is legitimately full size
@@ -340,7 +349,67 @@ def test_no_full_loglik_array(k):
     # segments at once (tests/test_arhmm_marginals.py), so it is not checked here.
 
 
-# ------------------------------------------------- 4. global iters honored
+# ----------------------------------------------- 4. sampler memory budget
+
+
+def test_sampler_budget_controls_chunk_shapes_and_preserves_draws() -> None:
+    """Trace the actual sampler in both precisions, including cached calls."""
+    dtype = jnp.zeros(()).dtype
+    args = model_args(make_model(MN, MT, MS, MD, 1, dtype=dtype))
+    seed = jr.PRNGKey(9)
+    expected = _ref_sample(seed, *args)
+    row = 2 * MTN * MS * dtype.itemsize
+    # Seven sessions fit in one pass at exactly 7 * row. One byte less
+    # requires two balanced passes of four, even with global iters = 1.
+    for iters, budget, rows in [
+        (82, MN * row, MN),
+        (1, MN * row - 1, 4),
+        (1, 3 * row, 3),
+        (82, 3 * row, 3),
+        (1, 1, 1),
+        (1, None, MN),
+    ]:
+        set_mixed_map_iters(iters)
+        set_discrete_sampler_budget(budget)
+        assert get_discrete_sampler_budget() == budget
+        np.testing.assert_array_equal(resample_discrete_stateseqs(seed, *args), expected)
+        traced = jax.make_jaxpr(lambda *a: resample_discrete_stateseqs(seed, *a))(*args)
+        shapes = all_shapes(traced)
+        assert max(s[0] for s in shapes if s[1:] == (MTN, MS)) == rows
+
+
+@pytest.mark.parametrize("budget", [0, -1])
+def test_invalid_sampler_budget_leaves_setting_unchanged(budget: int) -> None:
+    set_discrete_sampler_budget(512)
+    with pytest.raises(ValueError):
+        set_discrete_sampler_budget(budget)
+    assert get_discrete_sampler_budget() == 512
+
+
+@pytest.mark.parametrize(
+    "stats,passes",
+    [(None, 6), ({}, 6), ({"bytes_limit": 16 * 2**30}, 9)],
+)
+def test_automatic_sampler_budget(
+    monkeypatch: pytest.MonkeyPatch, stats: dict[str, int] | None, passes: int
+) -> None:
+    """715 recordings produce 1430 segments and about 21.4 GiB of temporaries."""
+    device = Mock()
+    device.memory_stats.return_value = stats
+    monkeypatch.setattr(jax, "devices", lambda: [device])
+    row = 2 * 10027 * 100 * 8
+    assert _discrete_sampler_chunks(1430, row, 1, None) == (passes, 1)
+
+
+def test_sampler_budget_accounts_for_device_fallback() -> None:
+    # Each device fits four segments. mixed_map falls back to a single
+    # device if one pass would round an odd batch up past its actual size.
+    assert _discrete_sampler_chunks(8, 100, 2, 400) == (1, 2)
+    assert _discrete_sampler_chunks(7, 100, 2, 400) == (2, 2)
+    assert _discrete_sampler_chunks(3, 100, 4, 100) == (3, 1)
+
+
+# ------------------------------------------------- 5. global iters honored
 
 
 def test_set_mixed_map_iters_is_honored_after_first_call():
@@ -350,7 +419,6 @@ def test_set_mixed_map_iters_is_honored_after_first_call():
     fns = {
         "marginals": lambda: stateseq_marginals(*a),
         "mode": lambda: stateseq_mode(*a),
-        "sample": lambda: resample_discrete_stateseqs(jr.PRNGKey(0), *a),
     }  # not marginal_log_likelihood, which ignores the setting (see above)
     for name, f in fns.items():
         jaxprs = {}

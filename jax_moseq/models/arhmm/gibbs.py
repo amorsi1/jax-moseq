@@ -11,6 +11,7 @@ from jax_moseq.utils import (
     nan_check,
     mixed_map,
     mixed_map_jit,
+    get_discrete_sampler_budget,
 )
 from jax_moseq.utils.precision import full_float32_matmuls
 
@@ -30,15 +31,47 @@ from jax_moseq.utils.autoregression import (
 from jax_moseq.models.arhmm.log_prob import map_log_likelihoods
 from jax_moseq.utils.transitions import resample_hdp_transitions
 from functools import partial
-from typing import Callable, Optional
+from math import ceil
+from typing import Any, Callable, Optional
 
 na = jnp.newaxis
 
 
-@mixed_map_jit
+def _discrete_sampler_chunks(
+    n: int, bytes_per_segment: int, gpus: int, budget: Optional[int]
+) -> tuple[int, int]:
+    """Choose the fewest mixed_map passes that fit the estimate per device."""
+    if budget is None:
+        stats = jax.devices()[0].memory_stats() or {}
+        limit = stats.get("bytes_limit")
+        budget = int(0.15 * limit) if limit else 4 * 2**30
+
+    if gpus < 1:
+        raise ValueError("gpus must be at least 1")
+    if gpus > n:
+        gpus = 1
+    per_device = max(1, budget // bytes_per_segment)
+    iters = ceil(n / (per_device * gpus))
+    # A single uneven pass makes mixed_map fall back to one device, which
+    # could exceed its budget even though the segments fit across devices.
+    if n % gpus and n > per_device:
+        iters = max(2, iters)
+    return iters, gpus
+
+
+@mixed_map_jit(chunk_setting=("sampler_budget", get_discrete_sampler_budget))
 def resample_discrete_stateseqs(
-    seed, x, mask, Ab, Q, pi, *, mixed_map_iters=None, mixed_map_gpus=None, **kwargs
-):
+    seed: jax.Array,
+    x: jax.Array,
+    mask: jax.Array,
+    Ab: jax.Array,
+    Q: jax.Array,
+    pi: jax.Array,
+    *,
+    sampler_budget: Optional[int] = None,
+    mixed_map_gpus: int = 1,
+    **kwargs: Any,
+) -> jax.Array:
     """
     Resamples the discrete state sequence ``z``.
 
@@ -52,6 +85,9 @@ def resample_discrete_stateseqs(
     Either way each segment's log likelihoods are computed, masked and sampled
     from inside one :py:func:`jax_moseq.utils.mixed_map` over segments, so
     the log likelihoods of only a chunk of segments are held at once.
+    Each chunk repeats the scan over time. To minimize these scans, chunk
+    size follows :py:func:`jax_moseq.utils.set_discrete_sampler_budget`
+    independently of the global ``mixed_map_iters`` setting.
 
     Parameters
     ----------
@@ -77,28 +113,31 @@ def resample_discrete_stateseqs(
     """
     mask = mask.astype(float)
     seeds = jr.split(seed, mask.shape[0])
-    ll_dtype = jax.eval_shape(map_log_likelihoods, x[:1], mask[:1], Ab, Q).dtype
+    ll = jax.eval_shape(map_log_likelihoods, x[:1], mask[:1], Ab, Q)
 
-    if hmm_sampler_uses_log_space(ll_dtype):
+    if hmm_sampler_uses_log_space(ll.dtype):
         sample = jax.vmap(sample_hmm_stateseq_from_log_likelihoods, in_axes=(0, na, 0))
 
-        def chunk_stateseqs(seeds, x, mask):
+        def chunk_stateseqs(seeds: jax.Array, x: jax.Array, mask: jax.Array) -> jax.Array:
             return sample(seeds, pi, map_log_likelihoods(x, mask, Ab, Q))[1]
 
     else:
         sample = jax.vmap(sample_hmm_stateseq_from_likelihoods, in_axes=(0, na, 0, 0))
 
-        def likelihoods(lls):
+        def likelihoods(lls: jax.Array) -> tuple[jax.Array, jax.Array]:
             ll_max = lls.max(axis=1)
             return jnp.exp(lls - ll_max[:, na]), ll_max
 
-        def chunk_stateseqs(seeds, x, mask):
+        def chunk_stateseqs(seeds: jax.Array, x: jax.Array, mask: jax.Array) -> jax.Array:
             probs, ll_max = map_log_likelihoods(x, mask, Ab, Q, likelihoods)
             return sample(seeds, pi, probs, ll_max)[1]
 
-    mixed = mixed_map(
-        chunk_stateseqs, iters=mixed_map_iters, gpus=mixed_map_gpus, batched=True
+    # Allow two state-by-frame buffers per segment, using the actual
+    # likelihood dtype after mask promotion. This runs only while tracing.
+    iters, gpus = _discrete_sampler_chunks(
+        x.shape[0], 2 * ll.size * ll.dtype.itemsize, mixed_map_gpus, sampler_budget
     )
+    mixed = mixed_map(chunk_stateseqs, iters=iters, gpus=gpus, batched=True)
     return mixed(seeds, x, mask)
 
 
